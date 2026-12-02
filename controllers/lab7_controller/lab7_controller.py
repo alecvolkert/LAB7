@@ -37,6 +37,7 @@ import numpy as np
 from scipy import ndimage
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
+from skimage.graph import MCP_Geometric
 
 from controller import Robot, Display
 
@@ -80,6 +81,7 @@ V_MAX = 0.26                   # [m/s] top driving speed
 LIFT_TRAVEL = 0.22             # lift height while driving (gripper stowed, see stow())
 WRIST_STOW = math.pi - 0.3     # wrist yaw that tucks the gripper above the base
 # Add your own parameters (thresholds, gains, speeds, ...) here.
+OCC_HIT_THRESHOLD = 10
 
 viz = dict(path=None, targets=None, obj=None, phase='starting', last=-1.0)
 
@@ -393,13 +395,32 @@ class VoxelMap:
         Watch out for points that hit the robot itself (SELF_BOX).
         EXTRA CREDIT: also count the hits per voxel in self.hits (3-D map).
         """
-        assert False, 'TODO (PART 1): VoxelMap.update is not implemented yet'
+        minx, maxx, miny, maxy = SELF_BOX
+        in_box = ((pts[:,0] < maxx) & (pts[:,0] > minx) & (pts[:,1] < maxy) & (pts[:,1] > miny))
+        pts = pts[~in_box]
+
+        world_pts = to_world(pts, pose3d)
+        x, y, z = world_pts[:, 0], world_pts[:, 1], world_pts[:, 2]
+        above_floor = (z >= FLOOR_Z) & (z < ROBOT_HEIGHT)
+        x_obst, y_obst = x[above_floor], y[above_floor]
+        x_free, y_free = x[~above_floor], y[~above_floor]
+        
+        #obstacle detected
+        iy, ix, ok = self._index(x_obst, y_obst)
+        np.add.at(self.col_hits, (iy[ok], ix[ok]), 1)
+
+        #free space detected
+        iy, ix, ok = self._index(x_free, y_free)
+        np.add.at(self.free_count, (iy[ok], ix[ok]), 1)
+            
 
     def occupied(self):
         """TODO: 2-D obstacle map (ny x nx, bool) from self.col_hits. Like the Lab 5 threshold:
         a few stray hits must not become obstacles."""
-        assert False, 'TODO (PART 1): VoxelMap.occupied is not implemented yet'
 
+        return self.col_hits >= OCC_HIT_THRESHOLD
+ 
+            
     def top(self):
         """Height [m] of the highest 3-D map voxel (with >= 2 hits) in each cell (ny x nx), or None
         if there is no 3-D map (self.hits is empty; it is extra credit)."""
@@ -410,7 +431,9 @@ class VoxelMap:
 
     def free(self):
         """TODO: 2-D free-space map (ny x nx, bool). Cells never seen are unknown, not free."""
-        assert False, 'TODO (PART 1): VoxelMap.free is not implemented yet'
+
+        return self.free_count >= OCC_HIT_THRESHOLD
+
 
     def voxels(self, min_hits=OBST_HITS):
         """Occupied voxels as an N x 3 array of (row, column, layer), only in occupied cells
@@ -457,6 +480,11 @@ class Planner:
         self.m = vmap
         self.ny, self.nx = vmap.ny, vmap.nx
         self.dist = None
+        self.passable
+        self.occ
+        self.free
+        self.cost
+
 
     def update(self, r_lethal=R_LETHAL):
         """Build the planning map from the current map (vmap.occupied() and vmap.free()).
@@ -468,6 +496,24 @@ class Planner:
           self.clear     distance [m] from every cell to the nearest obstacle or unknown cell
           self.cost      cost of every cell (higher close to obstacles)
         """
+
+        self.occ = self.m.occupied()
+        self.free = self.m.free()
+        blocked = self.occ | ~self.free
+
+        self.clear = ndimage.distance_transform_edt(~blocked) * VOX
+        self.passable = self.clear > r_lethal
+
+        # base cost 1, rising as you get close to obstacles; impassable = inf
+        self.cost = np.where(self.passable,
+                            1.0 + 1.0 / np.maximum(self.clear, 1e-3),
+                            np.inf)
+            
+
+            
+
+
+
         assert False, 'TODO (PART 2): Planner.update is not implemented yet'
 
     def from_robot(self, x, y):
@@ -475,11 +521,21 @@ class Planner:
         TODO: set self.dist (ny x nx path costs, np.inf = unreachable), keep whatever path_to()
         needs, and return self.dist.
         """
+
+        iy, ix = self.m.cell(x, y)
+        self._mcp = MCP_Geometric(self.cost, fully_connected=True)
+        self.dist, _ = self._mcp.find_costs([(iy, ix)])
+        return self.dist
         assert False, 'TODO (PART 2): Planner.from_robot is not implemented yet'
 
     def path_to(self, iy, ix):
         """TODO: path from the robot to cell (row iy, column ix) as a list of world (x, y)
         points, or None if that cell cannot be reached."""
+
+        if self.dist is None or not np.isfinite(self.dist[iy, ix]):
+            return None
+        cells = self._mcp.traceback((iy, ix))        # list of (iy, ix), start -> goal
+        return [self.m.center(cy, cx) for cy, cx in cells]
         assert False, 'TODO (PART 2): Planner.path_to is not implemented yet'
 
 
@@ -502,12 +558,27 @@ def plan(r_lethal=R_LETHAL):
 def obstacle_points(pts):
     """TODO: x, y (base frame) of the lidar points (N x 3, base frame) that the robot could
     hit while driving. Return two arrays (px, py)."""
-    assert False, 'TODO (PART 3): obstacle_points is not implemented yet'
+
+    x, y, z = pts[:,0], pts[:,1], pts[:,2]
+
+    out = (x > SELF_BOX) & (x < -SELF_BOX) & (y > SELF_BOX) & (y < -SELF_BOX)
+    keep = (z >= FLOOR_Z) & (z < ROBOT_HEIGHT) & out
+
+    return x[keep], y[keep]
+    assert False, 'TODO     (PART 3): obstacle_points is not implemented yet'
 
 
 def footprint_dist(px, py):
     """TODO: distance of each point (base frame) to the robot's outline (ROBOT_FOOTPRINT);
     0 for points inside it. Return an array."""
+
+    minx ,maxx, miny, maxy = ROBOT_FOOTPRINT
+
+    dx = np.maximum(np.maximum(minx - px, px - maxx), 0.0)
+    dy = np.maximum(np.maximum(miny - py, py - maxy), 0.0)
+
+    return np.hypot(dx, dy)
+    
     assert False, 'TODO (PART 3): footprint_dist is not implemented yet'
 
 
@@ -551,6 +622,22 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
     'reached' (within tol of the last point), 'blocked' (an obstacle is too close: stop before
     touching it) or 'timeout'. Call step() and sense() every iteration.
     """
+
+    index = 0
+    while(1):
+        step()
+        
+        px, py = obstacle_points(sense())
+        d = footprint_dist(px, py)
+        pose_x, pose_y, pose_theta= stretch.pose()
+        p = np.sqrt((pose_x - path[index][0])**2 + (pose_y - path[index][1])**2)
+        a = wrap(np.atan2((path[index][1] - pose_y), (path[index][0] - pose_x)) - pose_theta)
+        h = wrap(np.atan2((path[(index+1)%len(path)][1] - path[index][1]), (path[(index+1)%len(path)][0] - path[index][0])) - pose_theta)
+
+
+
+
+
     assert False, 'TODO (PART 3): follow is not implemented yet'
 
 
