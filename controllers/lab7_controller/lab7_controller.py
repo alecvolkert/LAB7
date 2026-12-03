@@ -82,8 +82,10 @@ LIFT_TRAVEL = 0.22             # lift height while driving (gripper stowed, see 
 WRIST_STOW = math.pi - 0.3     # wrist yaw that tucks the gripper above the base
 # Add your own parameters (thresholds, gains, speeds, ...) here.
 OCC_HIT_THRESHOLD = 10
+FREE_THRESHOLD = 2
 CAND_MIN_CELLS = 2             # smallest blob that can be the pick object [cells]
 CAND_MAX_SIDE = 6              # longest side of a blob that can be the pick object [cells]
+
 
 viz = dict(path=None, targets=None, obj=None, phase='starting', last=-1.0)
 
@@ -398,13 +400,14 @@ class VoxelMap:
         EXTRA CREDIT: also count the hits per voxel in self.hits (3-D map).
         """
         minx, maxx, miny, maxy = SELF_BOX
-        in_box = ((pts[:,0] < maxx) & (pts[:,0] > minx) & (pts[:,1] < maxy) & (pts[:,1] > miny))
+        m = 0.05 #self margin
+        in_box = ((pts[:,0] < maxx + m) & (pts[:,0] > minx - m) & (pts[:,1] < maxy + m) & (pts[:,1] > miny - m))
         pts = pts[~in_box]
 
         world_pts = to_world(pts, pose3d)
         x, y, z = world_pts[:, 0], world_pts[:, 1], world_pts[:, 2]
         obstacle = (z >= FLOOR_Z) & (z < ROBOT_HEIGHT)
-        floor = z < FLOOR_Z
+        floor = z < pose3d[0][2] + LIDAR_POS[2]
         x_obst, y_obst = x[obstacle], y[obstacle]
         x_free, y_free = x[floor], y[floor]
 
@@ -413,9 +416,13 @@ class VoxelMap:
         iy, ix, ok = self._index(x_obst, y_obst)
         np.add.at(self.col_hits, (iy[ok], ix[ok]), 1)
 
-        #free space detected
-        iy, ix, ok = self._index(x_free, y_free)
-        np.add.at(self.free_count, (iy[ok], ix[ok]), 1)
+        #free space detected, add passed over floor cels 
+        rx, ry = pose3d[0][0], pose3d[0][1]        
+        for t in np.linspace(0, 1, 120):            
+            iy, ix, ok = self._index(rx + (x_free - rx)*t, ry + (y_free - ry)*t)
+            np.add.at(self.free_count, (iy[ok], ix[ok]), 1)
+
+
             
 
     def occupied(self):
@@ -436,7 +443,7 @@ class VoxelMap:
     def free(self):
         """TODO: 2-D free-space map (ny x nx, bool). Cells never seen are unknown, not free."""
 
-        return self.free_count >= OCC_HIT_THRESHOLD
+        return self.free_count >= FREE_THRESHOLD
 
 
     def voxels(self, min_hits=OBST_HITS):
@@ -529,7 +536,6 @@ class Planner:
         self._mcp = MCP_Geometric(self.cost, fully_connected=True)
         self.dist, _ = self._mcp.find_costs([(iy, ix)])
         return self.dist
-        assert False, 'TODO (PART 2): Planner.from_robot is not implemented yet'
 
     def path_to(self, iy, ix):
         """TODO: path from the robot to cell (row iy, column ix) as a list of world (x, y)
@@ -539,7 +545,6 @@ class Planner:
             return None
         cells = self._mcp.traceback((iy, ix))        # list of (iy, ix), start -> goal
         return [self.m.center(cy, cx) for cy, cx in cells]
-        assert False, 'TODO (PART 2): Planner.path_to is not implemented yet'
 
 
 planner = Planner(vmap)
@@ -582,8 +587,6 @@ def footprint_dist(px, py):
 
     return np.hypot(dx, dy)
     
-    assert False, 'TODO (PART 3): footprint_dist is not implemented yet'
-
 
 def robust_min(d, k=3):
     """k-th smallest value of array d (9.0 if d has fewer than k values).
@@ -657,18 +660,22 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
                 mark_obstacle(px, py)   
                 return 'blocked'
 
-        ################finish adding lab 3 stuff
-            d = footprint_dist(px, py)
-            pose_x, pose_y, pose_theta= stretch.pose()
-            p = np.sqrt((pose_x - path[index][0])**2 + (pose_y - path[index][1])**2)
-            a = wrap(np.atan2((path[index][1] - pose_y), (path[index][0] - pose_x)) - pose_theta)
-            h = wrap(np.atan2((path[(index+1)%len(path)][1] - path[index][1]), (path[(index+1)%len(path)][0] - path[index][0])) - pose_theta)
+        #next waypoint
+        while index < len(path) - 1 and math.hypot(path[index][0] - x, path[index][1] - y) < LOOKAHEAD:
+            index += 1
+        tx, ty = path[index]
+
+        
+        p = math.hypot(gx - x, gy - y)     #distance to goal
+        a = wrap(math.atan2(ty - y, tx - x) - th)     #bearing to next
+        v = min(v_max, kp * p) * max(0.0, math.cos(a)) 
+        if abs(a) > 0.8: #find bearing if far off
+            v = 0.0
+        w = float(np.clip(ka * a, -1.0, 1.0))
+        stretch.drive(v, w)
 
 
-    
 
-
-    assert False, 'TODO (PART 3): follow is not implemented yet'
 
 
 def fresh_scan():
@@ -708,14 +715,46 @@ def back_off(dist=0.12):
 
 def rotate_to(theta, tol=0.01, time_limit=12.0):
     """TODO: turn in place to the world heading theta [rad]."""
-    assert False, 'TODO (PART 3): rotate_to is not implemented yet'
+    t0 = robot.getTime()
+    k = 2.0
+    while robot.getTime() - t0 < time_limit:
+        step()
+        sense()
+        tx, ty, th = stretch.pose()
+        error = wrap(theta - th)
+        if abs(error) < tol:
+            stretch.stop()
+            return True
+        turn_speed = float(np.clip(k*error, -0.8, 0.8))
+        if turn_speed < 0.1 and turn_speed > 0: stretch.drive(0.0, 0.1)
+        elif turn_speed > -0.1 and turn_speed <= 0: stretch.drive(0.0, -0.1)
+        else: stretch.drive(0.0, turn_speed)
+
+    stretch.stop()
+    return False
 
 
 def go_to(x, y, theta=None, tol=0.10, attempts=6, time_limit=90):
     """TODO: plan with the current map and drive to world (x, y), then turn to theta if given.
     Handle a blocked path (the map changes as the robot drives). Return True if the robot got
     there, False otherwise. time_limit [s] is for each attempt."""
-    assert False, 'TODO (PART 3): go_to is not implemented yet'
+
+    for attempt in range(attempts):
+        plan()
+        iy, ix = vmap.cell(x, y)
+        path = planner.path_to(iy, ix)
+        if path is None:
+            return False
+        arrived = (follow(path, tol=tol, time_limit=time_limit) == "reached")
+        if arrived:
+            if theta is not None:
+                rotate_to(theta)
+            return True
+        else:
+            back_off()
+
+    stretch.stop()
+    return False
 
 
 # =====================================================================================
