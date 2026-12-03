@@ -82,6 +82,8 @@ LIFT_TRAVEL = 0.22             # lift height while driving (gripper stowed, see 
 WRIST_STOW = math.pi - 0.3     # wrist yaw that tucks the gripper above the base
 # Add your own parameters (thresholds, gains, speeds, ...) here.
 OCC_HIT_THRESHOLD = 10
+CAND_MIN_CELLS = 2             # smallest blob that can be the pick object [cells]
+CAND_MAX_SIDE = 6              # longest side of a blob that can be the pick object [cells]
 
 viz = dict(path=None, targets=None, obj=None, phase='starting', last=-1.0)
 
@@ -663,7 +665,7 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
             h = wrap(np.atan2((path[(index+1)%len(path)][1] - path[index][1]), (path[(index+1)%len(path)][0] - path[index][0])) - pose_theta)
 
 
-
+    
 
 
     assert False, 'TODO (PART 3): follow is not implemented yet'
@@ -867,13 +869,47 @@ def check_map():
 def rect_fit(pts):
     """TODO: minimum-area rectangle around 2-D points (N x 2).
     Return (cx, cy, angle_of_long_axis in [0, pi), length, width)."""
-    assert False, 'TODO (PART 4): rect_fit is not implemented yet'
+    best_score = np.inf
+    for a in np.radians(range(90)):
+        axes = np.array([[np.cos(a), np.sin(a)], [-np.sin(a), np.cos(a)]])
+        proj = pts @ axes.T
+        lo, hi = proj.min(axis=0), proj.max(axis=0)
+        score = np.minimum(proj - lo, hi - proj).min(axis=1).mean()
+        if score < best_score:
+            best_score, best_a, best_axes, best_lo, best_hi = score, a, axes, lo, hi
+
+    cx, cy = (best_lo + best_hi) / 2 @ best_axes
+    length, width = best_hi - best_lo
+    if width > length:
+        length, width = width, length
+        best_a += np.pi / 2
+    return cx, cy, best_a % np.pi, length, width
 
 
 def object_candidates():
     """TODO: world (x, y) of the places in the map that could be the pick object, most likely
     first. (vmap.top() gives obstacle heights if you built the 3-D map, else None.)"""
-    assert False, 'TODO (PART 4): object_candidates is not implemented yet'
+    occupied = vmap.occupied()
+
+    #implement 3d part for further filtering (mask `occupied` by vmap.top() here, before labeling)
+
+
+    labeled, _ = ndimage.label(occupied, structure=np.ones((3, 3)))
+
+    scored = []
+    for group_id, slc in enumerate(ndimage.find_objects(labeled), start=1):
+        rows, cols = np.nonzero(labeled[slc] == group_id)
+        area = len(rows)
+        longest_side = max(slc[0].stop - slc[0].start, slc[1].stop - slc[1].start)    # [cells]
+        if area < CAND_MIN_CELLS or longest_side > CAND_MAX_SIDE:
+            continue
+
+        x, y = vmap.center(rows.mean() + slc[0].start, cols.mean() + slc[1].start)
+        score = abs(longest_side - OBJECT_SIZE[1] / VOX)   
+        scored.append((score, float(x), float(y)))
+
+    scored.sort(key=lambda c: c[0])                        
+    return [(x, y) for _, x, y in scored]
 
 
 def object_points(pts, guess, radius=0.16):
@@ -892,8 +928,12 @@ def object_points(pts, guess, radius=0.16):
 def inspect_candidate(cx, cy):
     """TODO: decide whether the candidate at (cx, cy) is the pick object (OBJECT_SIZE).
     Return (x, y, yaw, points) if it is, else None."""
-    assert False, 'TODO (PART 4): inspect_candidate is not implemented yet'
-
+    plan()
+    go_to(closest_reachable(cx, cy), math.atan2(cy, cx))
+    scan = fresh_scan()
+    points = object_points(scan, (cx, cy))
+    center_x, center_y, angle, length, width = rect_fit(points)
+    
 
 def detect_object():
     """Find the pick object: inspect your object_candidates() one by one with your
