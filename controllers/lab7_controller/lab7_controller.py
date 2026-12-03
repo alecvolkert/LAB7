@@ -401,9 +401,11 @@ class VoxelMap:
 
         world_pts = to_world(pts, pose3d)
         x, y, z = world_pts[:, 0], world_pts[:, 1], world_pts[:, 2]
-        above_floor = (z >= FLOOR_Z) & (z < ROBOT_HEIGHT)
-        x_obst, y_obst = x[above_floor], y[above_floor]
-        x_free, y_free = x[~above_floor], y[~above_floor]
+        obstacle = (z >= FLOOR_Z) & (z < ROBOT_HEIGHT)
+        floor = z < FLOOR_Z
+        x_obst, y_obst = x[obstacle], y[obstacle]
+        x_free, y_free = x[floor], y[floor]
+
         
         #obstacle detected
         iy, ix, ok = self._index(x_obst, y_obst)
@@ -480,10 +482,10 @@ class Planner:
         self.m = vmap
         self.ny, self.nx = vmap.ny, vmap.nx
         self.dist = None
-        self.passable
-        self.occ
-        self.free
-        self.cost
+        self.passable = None
+        self.occ = None
+        self.free = None
+        self.cost = None
 
 
     def update(self, r_lethal=R_LETHAL):
@@ -514,7 +516,6 @@ class Planner:
 
 
 
-        assert False, 'TODO (PART 2): Planner.update is not implemented yet'
 
     def from_robot(self, x, y):
         """Shortest paths from the robot at world (x, y) to every cell (Dijkstra or A*).
@@ -559,13 +560,13 @@ def obstacle_points(pts):
     """TODO: x, y (base frame) of the lidar points (N x 3, base frame) that the robot could
     hit while driving. Return two arrays (px, py)."""
 
+    minx, maxx, miny, maxy = SELF_BOX
     x, y, z = pts[:,0], pts[:,1], pts[:,2]
 
-    out = (x > SELF_BOX) & (x < -SELF_BOX) & (y > SELF_BOX) & (y < -SELF_BOX)
-    keep = (z >= FLOOR_Z) & (z < ROBOT_HEIGHT) & out
+    in_self = (x > minx) & (x < maxx) & (y > miny) & (y < maxy)
+    keep = (z >= FLOOR_Z) & (z < ROBOT_HEIGHT) & ~in_self
 
     return x[keep], y[keep]
-    assert False, 'TODO     (PART 3): obstacle_points is not implemented yet'
 
 
 def footprint_dist(px, py):
@@ -616,6 +617,9 @@ def mark_obstacle(px, py):
             vmap.hits[iy, ix, 2] = min(60000, int(vmap.hits[iy, ix, 2]) + 1000)
 
 
+LOOKAHEAD = 0.30      # [m] how far ahead on the path to steer toward
+STOP_FRONT = 0.08     # [m] stop if something is this close in front
+STOP_ANY = 0.03       # [m] stop if anything is this close to the outline
 def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
     """Drive along a list of world (x, y) points.
     TODO: steer toward a point a bit ahead on the path (your Lab 3 controller works). Return
@@ -624,15 +628,39 @@ def follow(path, v_max=V_MAX, tol=0.10, time_limit=None):
     """
 
     index = 0
+    viz['path'] = path
+    t0 = robot.getTime()
+    kp = 0.6
+    ka = 2.0
     while(1):
         step()
-        
-        px, py = obstacle_points(sense())
-        d = footprint_dist(px, py)
-        pose_x, pose_y, pose_theta= stretch.pose()
-        p = np.sqrt((pose_x - path[index][0])**2 + (pose_y - path[index][1])**2)
-        a = wrap(np.atan2((path[index][1] - pose_y), (path[index][0] - pose_x)) - pose_theta)
-        h = wrap(np.atan2((path[(index+1)%len(path)][1] - path[index][1]), (path[(index+1)%len(path)][0] - path[index][0])) - pose_theta)
+        pts = sense()
+        x, y, th = stretch.pose()
+
+        #check for goal or timeout
+        gx, gy = path[-1] 
+        if math.hypot(gx - x, gy - y) < tol:
+            stretch.stop()
+            return 'reached'
+        if time_limit is not None and robot.getTime() - t0 > time_limit:
+            stretch.stop()
+            return 'timeout'
+
+        #check for obstacle if new scan
+        if pts is not None:
+            px, py = obstacle_points(pts)
+            gf, gr = gaps_front_rear(px, py)
+            if gf < STOP_FRONT or robust_min(footprint_dist(px, py)) < STOP_ANY:
+                stretch.stop()
+                mark_obstacle(px, py)   
+                return 'blocked'
+
+        ################finish adding lab 3 stuff
+            d = footprint_dist(px, py)
+            pose_x, pose_y, pose_theta= stretch.pose()
+            p = np.sqrt((pose_x - path[index][0])**2 + (pose_y - path[index][1])**2)
+            a = wrap(np.atan2((path[index][1] - pose_y), (path[index][0] - pose_x)) - pose_theta)
+            h = wrap(np.atan2((path[(index+1)%len(path)][1] - path[index][1]), (path[(index+1)%len(path)][0] - path[index][0])) - pose_theta)
 
 
 
