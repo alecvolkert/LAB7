@@ -542,7 +542,10 @@ class Planner:
         """
 
         iy, ix = self.m.cell(x, y)
-        self._mcp = MCP_Geometric(self.cost, fully_connected=True)
+        cost = self.cost.copy()
+        if not np.isfinite(cost[iy, ix]):  #let robot escape from "too close"
+            cost[self.free & ~np.isfinite(cost)] = 50.0  
+        self._mcp = MCP_Geometric(cost, fully_connected=True)
         self.dist, _ = self._mcp.find_costs([(iy, ix)])
         return self.dist
 
